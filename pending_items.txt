@@ -1,6 +1,6 @@
 covers/4-d005231d.jpg	https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/367520/1eebc7e077ee345f126df35cd99c124273c4e4e3/library_capsule.jpg?t=1776125684
 covers/24-4ffd1e3d.jpg	https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2665680/library_600x900_2x.jpg
-covers/25-c1568e57.jpg	https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/3564560/library_600x900_2x.jpg
+covers/25-c1568e57.jpg	https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/3654560/library_600x900_2x.jpg
 covers/26-539f36b0.jpg	https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/2738170/library_600x900_2x.jpg
 covers/27-67c4a1a9.jpg	https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/5219010/library_600x900_2x.jpg
 covers/28-aa6c3d59.jpg	https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/936070/library_600x900_2x.jpg
