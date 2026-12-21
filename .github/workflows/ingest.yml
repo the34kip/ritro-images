@@ -3,8 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       files:
-        description: "Newline-separated paths under https://ritrohub.ir/data/uploads/ (e.g. listings/abc.webp)"
-        required: true
+        description: "Newline-separated paths under https://ritrohub.ir/data/uploads/ (empty = pending.txt in repo)"
+        required: false
+        default: ""
       base:
         description: "Source base URL"
         required: false
@@ -29,15 +30,21 @@ jobs:
           BASE: ${{ inputs.base }}
         run: |
           set -euo pipefail
-          printf '%s\n' "$FILES" | tr -d '\r' > /tmp/files.txt
+          if [ -n "$FILES" ]; then
+            printf '%s\n' "$FILES" | tr -d '\r' > /tmp/files.txt
+          else
+            tr -d '\r' < pending.txt > /tmp/files.txt
+          fi
+          total=0; ok=0; skip=0
           while IFS= read -r p; do
             [ -z "$p" ] && continue
+            total=$((total+1))
             p="${p#/}"
             case "$p" in
               *..*) echo "bad path $p"; exit 1 ;;
             esac
             mkdir -p "$(dirname "$p")"
-            if [ -f "$p" ]; then echo "exists $p"; continue; fi
+            if [ -f "$p" ]; then echo "exists $p"; skip=$((skip+1)); continue; fi
             code=$(curl -sS -L --retry 2 --max-time 60 -o "$p" -w "%{http_code}" "$BASE/$p")
             if [ "$code" != "200" ]; then echo "FAIL $code $p"; rm -f "$p"; exit 1; fi
             ctype=$(file -b --mime-type "$p" || true)
@@ -45,8 +52,9 @@ jobs:
               image/*) ;;
               *) echo "FAIL not image: $p ($ctype)"; rm -f "$p"; exit 1 ;;
             esac
-            echo "ok $p ($(stat -c%s "$p") bytes, $ctype)"
+            ok=$((ok+1)); echo "ok $p ($(stat -c%s "$p") bytes, $ctype)"
           done < /tmp/files.txt
+          echo "SUMMARY total=$total ok=$ok skip=$skip"
           git config user.name "ritro-images-bot"
           git config user.email "ritro-images-bot@users.noreply.github.com"
           git add -A
