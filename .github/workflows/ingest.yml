@@ -1,0 +1,56 @@
+name: ingest
+on:
+  workflow_dispatch:
+    inputs:
+      files:
+        description: "Newline-separated paths under https://ritrohub.ir/data/uploads/ (e.g. listings/abc.webp)"
+        required: true
+      base:
+        description: "Source base URL"
+        required: false
+        default: "https://ritrohub.ir/data/uploads"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ritro-images-ingest
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download from site and commit
+        env:
+          FILES: ${{ inputs.files }}
+          BASE: ${{ inputs.base }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$FILES" | tr -d '\r' > /tmp/files.txt
+          while IFS= read -r p; do
+            [ -z "$p" ] && continue
+            p="${p#/}"
+            case "$p" in
+              *..*) echo "bad path $p"; exit 1 ;;
+            esac
+            mkdir -p "$(dirname "$p")"
+            if [ -f "$p" ]; then echo "exists $p"; continue; fi
+            code=$(curl -sS -L --retry 2 --max-time 60 -o "$p" -w "%{http_code}" "$BASE/$p")
+            if [ "$code" != "200" ]; then echo "FAIL $code $p"; rm -f "$p"; exit 1; fi
+            ctype=$(file -b --mime-type "$p" || true)
+            case "$ctype" in
+              image/*) ;;
+              *) echo "FAIL not image: $p ($ctype)"; rm -f "$p"; exit 1 ;;
+            esac
+            echo "ok $p ($(stat -c%s "$p") bytes, $ctype)"
+          done < /tmp/files.txt
+          git config user.name "ritro-images-bot"
+          git config user.email "ritro-images-bot@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "nothing new"; else
+            git commit -m "images: ingest from site $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push
+          fi
