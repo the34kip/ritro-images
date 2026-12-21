@@ -3,11 +3,15 @@ on:
   workflow_dispatch:
     inputs:
       files:
-        description: "Newline-separated paths under https://ritrohub.ir/data/uploads/ (empty = pending.txt in repo)"
+        description: "Newline-separated paths under https://ritrohub.ir/data/uploads/ (empty = pending.txt)"
+        required: false
+        default: ""
+      items:
+        description: "Optional newline list of path<TAB>source-url (overrides files; empty = pending_items.txt when present)"
         required: false
         default: ""
       base:
-        description: "Source base URL"
+        description: "Source base URL for files mode"
         required: false
         default: "https://ritrohub.ir/data/uploads"
 
@@ -21,44 +25,51 @@ concurrency:
 jobs:
   ingest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: Download from site and commit
+      - name: Download and commit
         env:
           FILES: ${{ inputs.files }}
+          ITEMS: ${{ inputs.items }}
           BASE: ${{ inputs.base }}
         run: |
           set -euo pipefail
-          if [ -n "$FILES" ]; then
-            printf '%s\n' "$FILES" | tr -d '\r' > /tmp/files.txt
+          if [ -n "$ITEMS" ]; then
+            printf '%s\n' "$ITEMS" | tr -d '\r' > /tmp/items.txt
+          elif [ -f pending_items.txt ] && [ -s pending_items.txt ]; then
+            tr -d '\r' < pending_items.txt > /tmp/items.txt
+          elif [ -n "$FILES" ]; then
+            printf '%s\n' "$FILES" | tr -d '\r' | awk -F'\t' '{print $1"\t"ENVIRON["BASE"]"/"$1}' > /tmp/items.txt
           else
-            tr -d '\r' < pending.txt > /tmp/files.txt
+            tr -d '\r' < pending.txt | awk -F'\t' '{print $1"\t"ENVIRON["BASE"]"/"$1}' > /tmp/items.txt
           fi
           total=0; ok=0; skip=0
-          while IFS= read -r p; do
-            [ -z "$p" ] && continue
-            total=$((total+1))
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            p=$(printf '%s' "$line" | cut -f1)
+            url=$(printf '%s' "$line" | cut -f2)
             p="${p#/}"
+            total=$((total+1))
             case "$p" in
               *..*) echo "bad path $p"; exit 1 ;;
             esac
-            mkdir -p "$(dirname "$p")"
             if [ -f "$p" ]; then echo "exists $p"; skip=$((skip+1)); continue; fi
-            code=$(curl -sS -L --retry 2 --max-time 60 -o "$p" -w "%{http_code}" "$BASE/$p")
-            if [ "$code" != "200" ]; then echo "FAIL $code $p"; rm -f "$p"; exit 1; fi
+            mkdir -p "$(dirname "$p")"
+            code=$(curl -sS -L --retry 2 --max-time 90 -A "Mozilla/5.0 RitroHub/1.0" -o "$p" -w "%{http_code}" "$url" || true)
+            if [ "$code" != "200" ]; then echo "FAIL $code $p $url"; rm -f "$p"; continue; fi
             ctype=$(file -b --mime-type "$p" || true)
             case "$ctype" in
               image/*) ;;
-              *) echo "FAIL not image: $p ($ctype)"; rm -f "$p"; exit 1 ;;
+              *) echo "FAIL not image: $p ($ctype)"; rm -f "$p"; continue ;;
             esac
             ok=$((ok+1)); echo "ok $p ($(stat -c%s "$p") bytes, $ctype)"
-          done < /tmp/files.txt
+          done < /tmp/items.txt
           echo "SUMMARY total=$total ok=$ok skip=$skip"
           git config user.name "ritro-images-bot"
           git config user.email "ritro-images-bot@users.noreply.github.com"
           git add -A
           if git diff --cached --quiet; then echo "nothing new"; else
-            git commit -m "images: ingest from site $(date -u +%Y-%m-%dT%H:%MZ)"
+            git commit -m "images: ingest from source $(date -u +%Y-%m-%dT%H:%MZ)"
             git push
           fi
