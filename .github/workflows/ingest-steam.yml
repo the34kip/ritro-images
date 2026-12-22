@@ -1,0 +1,115 @@
+name: ingest-steam
+on:
+  workflow_dispatch:
+    inputs:
+      ids:
+        description: "comma-separated listing ids (default 109,148-161)"
+        required: false
+        default: "109,148,149,150,151,152,153,154,155,156,157,158,159,160,161"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ritro-images-steam-ingest
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch Steam cover + gallery images from listing API and commit
+        env:
+          IDS: ${{ inputs.ids }}
+        run: |
+          python3 - <<'PY'
+          import json, hashlib, os, subprocess, time, urllib.request
+          from urllib.parse import urlsplit
+
+          STEAM_HOSTS = ("steamstatic", "steamcdn", "steampowered")
+          BASE = "https://ritrohub.ir/api/listings/"
+
+          def is_steam(u):
+              if not isinstance(u, str) or not u.startswith("http"):
+                  return False
+              try:
+                  host = urlsplit(u).netloc.lower()
+              except Exception:
+                  return False
+              return any(h in host for h in STEAM_HOSTS)
+
+          def dest_for(lid, url, cover):
+              name = urlsplit(url).path.rsplit("/", 1)[-1]
+              ext = name.rsplit(".", 1)[-1].lower() if "." in name else "jpg"
+              if ext not in ("jpg", "jpeg", "png", "webp"):
+                  ext = "jpg"
+              h = hashlib.sha1(url.encode()).hexdigest()[:8]
+              return f"{'covers' if cover else 'gallery'}/{lid}-{h}.{ext}"
+
+          ids = [int(x) for x in os.environ["IDS"].split(",") if x.strip().isdigit()]
+          items = []
+          seen = set()
+          for lid in ids:
+              req = urllib.request.Request(BASE + str(lid), headers={"User-Agent": "RitroHub/1.0 (ingest)"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  data = json.loads(r.read().decode("utf-8"))
+              row = data.get("listing") or data
+              def add(u, cover=False):
+                  if not is_steam(u) or u in seen:
+                      return
+                  seen.add(u)
+                  items.append((dest_for(lid, u, cover), u))
+              imgs = list(row.get("images") or [])
+              if imgs:
+                  add(imgs[0], True)
+                  for u in imgs[1:]:
+                      add(u, False)
+              for it in list(row.get("gallery_media") or []):
+                  if isinstance(it, dict):
+                      add(it.get("url"), False)
+                      add(it.get("thumbnail"), False)
+                  elif isinstance(it, str):
+                      add(it, False)
+          with open("pending_items.txt", "w", encoding="utf-8") as f:
+              for p, u in items:
+                  f.write(f"{p}\t{u}\n")
+          print(f"ITEMS {len(items)} for ids {ids}")
+          total = ok = skip = 0
+          for p, u in items:
+              total += 1
+              if os.path.isfile(p):
+                  print("exists", p)
+                  skip += 1
+                  continue
+              os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+              try:
+                  req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0 RitroHub/1.0"})
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      data = r.read()
+                      status = int(getattr(r, "status", 200) or 200)
+                      ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                  if status != 200 or not data or not ctype.startswith("image/"):
+                      print("FAIL", status, ctype, p, u[:100])
+                      continue
+                  with open(p, "wb") as f:
+                      f.write(data)
+                  print("ok", p, len(data), ctype)
+                  ok += 1
+              except Exception as exc:
+                  print("FAIL", type(exc).__name__, p, u[:100])
+          print(f"SUMMARY total={total} ok={ok} skip={skip}")
+          subprocess.run(["git", "config", "user.name", "ritro-images-bot"], check=True)
+          subprocess.run(["git", "config", "user.email", "ritro-images-bot@users.noreply.github.com"], check=True)
+          subprocess.run(["git", "add", "-A"], check=True)
+          if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
+              subprocess.run(["git", "commit", "-m", "images: ingest steam covers+gallery for listings 109,148-161"], check=True)
+              for _ in range(5):
+                  if subprocess.run(["git", "pull", "--rebase", "origin", "main"]).returncode == 0 and subprocess.run(["git", "push", "origin", "HEAD:main"]).returncode == 0:
+                      print("pushed")
+                      break
+                  time.sleep(5)
+          else:
+              print("nothing new")
+          PY
