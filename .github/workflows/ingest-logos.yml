@@ -29,6 +29,15 @@ jobs:
           paths = [p.strip() for p in os.environ["PATHS"].split(",") if p.strip()]
           total = ok = skip = 0
           failed = []
+
+          def looks_like_image(data):
+              return (
+                  data[:8] == b"\x89PNG\r\n\x1a\n"
+                  or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+                  or data[:3] == b"\xff\xd8\xff"
+                  or data[:6] in (b"GIF87a", b"GIF89a")
+              )
+
           for p in paths:
               total += 1
               name = p.rsplit("/", 1)[-1]
@@ -39,23 +48,29 @@ jobs:
                   continue
               os.makedirs("logos", exist_ok=True)
               url = "https://ritrohub.ir" + p
-              try:
-                  req = urllib.request.Request(url, headers={"User-Agent": "RitroHub/1.0 (logos ingest)"})
-                  with urllib.request.urlopen(req, timeout=60) as r:
-                      data = r.read()
-                      status = int(getattr(r, "status", 200) or 200)
-                      ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                  if status != 200 or not data or not ctype.startswith("image/"):
-                      failed.append([p, status, ctype])
-                      print("FAIL", status, ctype, p)
-                      continue
-                  with open(dest, "wb") as f:
-                      f.write(data)
-                  print("ok", dest, len(data), ctype)
-                  ok += 1
-              except Exception as exc:
-                  failed.append([p, type(exc).__name__])
-                  print("FAIL", type(exc).__name__, p)
+              saved = False
+              for attempt in range(4):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "RitroHub/1.0 (logos ingest)"})
+                      with urllib.request.urlopen(req, timeout=60) as r:
+                          data = r.read()
+                          status = int(getattr(r, "status", 200) or 200)
+                          ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                      if status != 200 or not data or not looks_like_image(data):
+                          print("FAIL", status, ctype, len(data), p)
+                          time.sleep(3)
+                          continue
+                      with open(dest, "wb") as f:
+                          f.write(data)
+                      print("ok", dest, len(data), ctype)
+                      ok += 1
+                      saved = True
+                      break
+                  except Exception as exc:
+                      print("RETRY", type(exc).__name__, attempt, p)
+                      time.sleep(4)
+              if not saved:
+                  failed.append(p)
           print(f"SUMMARY total={total} ok={ok} skip={skip} failed={len(failed)}")
           subprocess.run(["git", "config", "user.name", "ritro-images-bot"], check=True)
           subprocess.run(["git", "config", "user.email", "ritro-images-bot@users.noreply.github.com"], check=True)
