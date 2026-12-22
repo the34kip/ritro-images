@@ -6,6 +6,10 @@ on:
         description: "comma-separated listing ids"
         required: false
         default: "109,148,149,150,151,152,153,154,155,156,157,158,159,160,161"
+      queue:
+        description: "optional committed queue file (dest<TAB>url lines); when set, ids are ignored"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -20,9 +24,10 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch Steam cover + gallery images from listing API and commit
+      - name: Fetch Steam cover + gallery images and commit
         env:
           IDS: ${{ inputs.ids }}
+          QUEUE: ${{ inputs.queue }}
         run: |
           python3 - <<'PY'
           import json, hashlib, os, subprocess, time, urllib.request
@@ -48,40 +53,54 @@ jobs:
               h = hashlib.sha1(url.encode()).hexdigest()[:8]
               return f"{'covers' if cover else 'gallery'}/{lid}-{h}.{ext}"
 
+          queue = os.environ.get("QUEUE", "").strip()
           ids = [int(x) for x in os.environ["IDS"].split(",") if x.strip().isdigit()]
           items = []
           seen = set()
           skipped = []
-          for lid in ids:
-              try:
-                  req = urllib.request.Request(BASE + str(lid), headers={"User-Agent": "RitroHub/1.0 (ingest)"})
-                  with urllib.request.urlopen(req, timeout=30) as r:
-                      data = json.loads(r.read().decode("utf-8"))
-              except Exception as exc:
-                  print("SKIP", lid, type(exc).__name__, getattr(exc, "code", ""))
-                  skipped.append(lid)
-                  continue
-              row = data.get("listing") or data
-              def add(u, cover=False):
-                  if not is_steam(u) or u in seen:
-                      return
-                  seen.add(u)
-                  items.append((dest_for(lid, u, cover), u))
-              imgs = list(row.get("images") or [])
-              if imgs:
-                  add(imgs[0], True)
-                  for u in imgs[1:]:
-                      add(u, False)
-              for it in list(row.get("gallery_media") or []):
-                  if isinstance(it, dict):
-                      add(it.get("url"), False)
-                      add(it.get("thumbnail"), False)
-                  elif isinstance(it, str):
-                      add(it, False)
+          if queue:
+              with open(queue, encoding="utf-8") as f:
+                  for line in f:
+                      line = line.rstrip("\n")
+                      if "\t" not in line:
+                          continue
+                      p, u = line.split("\t", 1)
+                      if not p or not u or u in seen:
+                          continue
+                      seen.add(u)
+                      items.append((p, u))
+          else:
+              for lid in ids:
+                  try:
+                      req = urllib.request.Request(BASE + str(lid), headers={"User-Agent": "RitroHub/1.0 (ingest)"})
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          data = json.loads(r.read().decode("utf-8"))
+                  except Exception as exc:
+                      print("SKIP", lid, type(exc).__name__, getattr(exc, "code", ""))
+                      skipped.append(lid)
+                      continue
+                  row = data.get("listing") or data
+                  def add(u, cover=False):
+                      if not is_steam(u) or u in seen:
+                          return
+                      seen.add(u)
+                      items.append((dest_for(lid, u, cover), u))
+                  imgs = list(row.get("images") or [])
+                  if imgs:
+                      add(imgs[0], True)
+                      for u in imgs[1:]:
+                          add(u, False)
+                  for it in list(row.get("gallery_media") or []):
+                      if isinstance(it, dict):
+                          add(it.get("url"), False)
+                          add(it.get("thumbnail"), False)
+                      elif isinstance(it, str):
+                          add(it, False)
           with open("pending_items.txt", "w", encoding="utf-8") as f:
               for p, u in items:
                   f.write(f"{p}\t{u}\n")
-          print(f"ITEMS {len(items)} for ids {ids} skipped={skipped}")
+          label = ("queue=" + queue) if queue else f"ids={ids} skipped={skipped}"
+          print(f"ITEMS {len(items)} for {label}")
           total = ok = skip = fail = 0
           for p, u in items:
               total += 1
@@ -111,7 +130,7 @@ jobs:
           subprocess.run(["git", "config", "user.name", "ritro-images-bot"], check=True)
           subprocess.run(["git", "config", "user.email", "ritro-images-bot@users.noreply.github.com"], check=True)
           subprocess.run(["git", "add", "-A"], check=True)
-          msg = "images: ingest steam covers+gallery for listings " + ",".join(str(x) for x in ids)
+          msg = ("images: ingest steam covers+gallery from queue " + queue) if queue else "images: ingest steam covers+gallery for listings " + ",".join(str(x) for x in ids)
           if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
               subprocess.run(["git", "commit", "-m", msg], check=True)
               for _ in range(5):
