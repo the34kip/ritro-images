@@ -1,0 +1,73 @@
+name: ingest-logos
+on:
+  workflow_dispatch:
+    inputs:
+      paths:
+        description: "comma-separated /data/uploads paths to fetch and store under logos/"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ritro-images-logos
+  cancel-in-progress: false
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch logo files from ritrohub.ir and commit under logos/
+        env:
+          PATHS: ${{ inputs.paths }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, time, urllib.request
+
+          paths = [p.strip() for p in os.environ["PATHS"].split(",") if p.strip()]
+          total = ok = skip = 0
+          failed = []
+          for p in paths:
+              total += 1
+              name = p.rsplit("/", 1)[-1]
+              dest = f"logos/{name}"
+              if os.path.isfile(dest):
+                  print("exists", dest)
+                  skip += 1
+                  continue
+              os.makedirs("logos", exist_ok=True)
+              url = "https://ritrohub.ir" + p
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "RitroHub/1.0 (logos ingest)"})
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      data = r.read()
+                      status = int(getattr(r, "status", 200) or 200)
+                      ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                  if status != 200 or not data or not ctype.startswith("image/"):
+                      failed.append([p, status, ctype])
+                      print("FAIL", status, ctype, p)
+                      continue
+                  with open(dest, "wb") as f:
+                      f.write(data)
+                  print("ok", dest, len(data), ctype)
+                  ok += 1
+              except Exception as exc:
+                  failed.append([p, type(exc).__name__])
+                  print("FAIL", type(exc).__name__, p)
+          print(f"SUMMARY total={total} ok={ok} skip={skip} failed={len(failed)}")
+          subprocess.run(["git", "config", "user.name", "ritro-images-bot"], check=True)
+          subprocess.run(["git", "config", "user.email", "ritro-images-bot@users.noreply.github.com"], check=True)
+          subprocess.run(["git", "add", "-A"], check=True)
+          if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
+              subprocess.run(["git", "commit", "-m", "logos: add company/source logos from the site"], check=True)
+              for _ in range(5):
+                  if subprocess.run(["git", "pull", "--rebase", "origin", "main"]).returncode == 0 and \
+                     subprocess.run(["git", "push", "origin", "HEAD:main"]).returncode == 0:
+                      print("pushed")
+                      break
+                  time.sleep(5)
+          else:
+              print("nothing new")
+          PY
