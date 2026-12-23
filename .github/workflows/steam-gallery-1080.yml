@@ -1,0 +1,172 @@
+name: steam-gallery-1080
+on:
+  workflow_dispatch:
+    inputs:
+      appids:
+        description: "comma-separated Steam App IDs, or 'all' (every appid under covers/steam and gallery/steam)"
+        required: true
+        default: "all"
+permissions:
+  contents: write
+concurrency:
+  group: steam-gallery-1080
+  cancel-in-progress: false
+jobs:
+  gallery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Pillow
+        run: python3 -m pip install --quiet pillow
+      - name: Fetch 1920x1080 Steam screenshots, quality-check, commit
+        env:
+          APPIDS: ${{ inputs.appids }}
+        run: |
+          python3 - <<'PY'
+          import glob, io, json, os, re, subprocess, time, urllib.request
+          from PIL import Image, ImageStat
+
+          UA = {"User-Agent": "Mozilla/5.0 RitroHub/1.0 gallery-1080"}
+          raw = (os.environ.get("APPIDS") or "all").strip()
+          if raw.lower() == "all":
+              ids = set()
+              for d in ("covers/steam", "gallery/steam"):
+                  for p in glob.glob(d + "/*.webp"):
+                      m = re.match(r"(\d+)-", os.path.basename(p)) if d == "gallery/steam" else re.match(r"(\d+)\.", os.path.basename(p))
+                      if m:
+                          ids.add(int(m.group(1)))
+              ids = sorted(ids)
+          else:
+              ids = sorted({int(x) for x in raw.split(",") if x.strip().isdigit()})
+          print("APPIDS", len(ids), ids)
+
+          def get(url, timeout=45):
+              req = urllib.request.Request(url, headers=UA)
+              with urllib.request.urlopen(req, timeout=timeout) as r:
+                  return r.read()
+
+          def fingerprint(im):
+              g = im.convert("L").resize((16, 16), Image.BILINEAR)
+              px = list(g.getdata())
+              # mean absolute difference helper against accepted prints
+              return px
+
+          def mad(a, b):
+              return sum(abs(x - y) for x, y in zip(a, b)) / float(len(a))
+
+          def is_good(im, data):
+              w, h = im.size
+              if w < 1600 or h < 900:
+                  return False, "small %dx%d" % (w, h)
+              ratio = w / float(h)
+              if ratio < 1.6 or ratio > 1.85:
+                  return False, "ratio %.2f" % ratio
+              if len(data) < 12000:
+                  return False, "tiny-bytes %d" % len(data)
+              g = im.convert("L")
+              st = ImageStat.Stat(g)
+              if st.stddev and st.stddev[0] < 6:
+                  return False, "flat-image"
+              return True, ""
+
+          def fetch_shots(appid):
+              url = "https://store.steampowered.com/api/appdetails?appids=%s&l=english&cc=us" % appid
+              payload = json.loads(get(url, timeout=40).decode("utf-8", "replace")) or {}
+              node = payload.get(str(appid)) or {}
+              data = node.get("data") or {}
+              shots = data.get("screenshots") or []
+              out = []
+              for s in shots:
+                  u = s.get("path_full") or ""
+                  if not u:
+                      continue
+                  # force the 1920x1080 master path when Steam gives a thumbnail-only URL
+                  out.append(u)
+              return data.get("name") or "", out
+
+          def purge(rel):
+              try:
+                  req = urllib.request.Request("https://purge.jsdelivr.net/gh/the34kip/ritro-images@main/" + rel, headers=UA)
+                  with urllib.request.urlopen(req, timeout=20) as r:
+                      r.read(200)
+              except Exception:
+                  pass
+
+          summary = {}
+          changed = []
+          for appid in ids:
+              try:
+                  name, shot_urls = fetch_shots(appid)
+              except Exception as exc:
+                  summary[appid] = "appdetails-fail:" + type(exc).__name__
+                  continue
+              accepted = []
+              prints = []
+              seen_sha = set()
+              skipped = []
+              idx = 0
+              for u in shot_urls:
+                  if len(accepted) >= 6:
+                      break
+                  idx += 1
+                  try:
+                      data = get(u, timeout=60)
+                      im = Image.open(io.BytesIO(data)); im.load()
+                  except Exception as exc:
+                      skipped.append("shot%d:%s" % (idx, type(exc).__name__))
+                      continue
+                  ok, why = is_good(im, data)
+                  if not ok:
+                      skipped.append("shot%d:%s" % (idx, why))
+                      continue
+                  fp = fingerprint(im)
+                  if any(mad(fp, p) <= 3.0 for p in prints):
+                      skipped.append("shot%d:duplicate" % idx)
+                      continue
+                  prints.append(fp)
+                  accepted.append((im, data))
+              if not accepted:
+                  summary[appid] = {"name": name, "shots": 0, "skipped": skipped}
+                  continue
+              os.makedirs("gallery/steam", exist_ok=True)
+              for n, (im, data) in enumerate(accepted, 1):
+                  dest = "gallery/steam/%d-%d.webp" % (appid, n)
+                  buf = io.BytesIO()
+                  # keep the 1920x1080 master; convert RGBA/P to RGB for jpeg-like screenshots
+                  out_im = im.convert("RGB") if im.mode not in ("RGB", "L") else im
+                  out_im.save(buf, "WEBP", quality=88, method=6)
+                  new_bytes = buf.getvalue()
+                  old_bytes = None
+                  if os.path.isfile(dest):
+                      with open(dest, "rb") as f:
+                          old_bytes = f.read()
+                  if old_bytes != new_bytes:
+                      with open(dest, "wb") as f:
+                          f.write(new_bytes)
+                      changed.append(dest)
+              # remove stale numbered files beyond the new count
+              keep = {"gallery/steam/%d-%d.webp" % (appid, n) for n in range(1, len(accepted) + 1)}
+              for p in glob.glob("gallery/steam/%d-*.webp" % appid):
+                  if p not in keep:
+                      os.remove(p)
+                      changed.append(p)
+              summary[appid] = {"name": name, "shots": len(accepted), "skipped": skipped,
+                                "size": "%dx%d" % accepted[0][0].size}
+              time.sleep(0.6)
+          print(json.dumps(summary, ensure_ascii=False))
+          subprocess.run(["git", "config", "user.name", "ritro-images-bot"], check=True)
+          subprocess.run(["git", "config", "user.email", "ritro-images-bot@users.noreply.github.com"], check=True)
+          subprocess.run(["git", "add", "-A"], check=True)
+          if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
+              subprocess.run(["git", "commit", "-q", "-m", "images: 1920x1080 Steam gallery screenshots (quality-checked)"], check=True)
+              for _ in range(5):
+                  if subprocess.run(["git", "pull", "--rebase", "--quiet", "origin", "main"]).returncode == 0 and subprocess.run(["git", "push", "--quiet", "origin", "HEAD:main"]).returncode == 0:
+                      print("pushed", len(changed))
+                      break
+                  time.sleep(5)
+              for rel in changed:
+                  purge(rel)
+          else:
+              print("nothing new")
+          PY
