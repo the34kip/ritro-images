@@ -48,7 +48,6 @@ jobs:
               ]
 
           def browse_assets(appid):
-              """Resolve the real asset paths (hashed store_item_assets folders) for an appid."""
               payload = {"ids": [{"appid": appid, "item_type": 0}],
                          "context": {"language": "english", "country_code": "US"},
                          "data_request": {"include_assets": True}}
@@ -71,10 +70,14 @@ jobs:
 
               return {"name": item.get("name") or "", "url": asset_url}
 
-          def save_webp(data, dest, max_w=None, q=88, alpha=False):
+          def save_webp(data, dest, max_w=None, q=88, alpha=False, crop_portrait=False):
               if os.path.isfile(dest):
                   return "exists"
               im = Image.open(io.BytesIO(data)); im.load()
+              if crop_portrait and im.width > im.height * 2 / 3:
+                  w = max(1, round(im.height * 2 / 3))
+                  left = (im.width - w) // 2
+                  im = im.crop((left, 0, left + w, im.height))
               if alpha:
                   im = im.convert("RGBA")
               else:
@@ -117,23 +120,33 @@ jobs:
               except Exception as exc:
                   summary["name"][appid] = "err:" + type(exc).__name__
               asset = (info or {}).get("url") or (lambda _n: "")
-              # cover: Steam library capsule 600x900 (2x when available), then old CDN paths
+              # cover: Steam library capsule 600x900, then header fallback (cropped to 2:3)
               urls = [asset("library_capsule_2x"), asset("library_capsule")]
               urls += candidates(appid, "library_600x900.jpg") + candidates(appid, "library_600x900_2x.jpg")
               data, err = fetch_first(urls)
               if data is not None:
                   summary["cover"][appid] = save_webp(data, "covers/steam/%s.webp" % appid, q=86)
               else:
-                  summary["cover"][appid] = err
-              # hero: Steam library hero 16:9 (2x when available), then old CDN path
+                  fb = [asset("header_2x"), asset("header"), asset("main_capsule_2x"), asset("main_capsule")]
+                  data, err2 = fetch_first(fb)
+                  if data is not None:
+                      summary["cover"][appid] = save_webp(data, "covers/steam/%s.webp" % appid, q=86, crop_portrait=True)
+                  else:
+                      summary["cover"][appid] = err + "/" + err2
+              # hero: Steam library hero 16:9, then header/background fallback
               urls = [asset("library_hero_2x"), asset("library_hero")]
               urls += candidates(appid, "library_hero.jpg")
               data, err = fetch_first(urls)
               if data is not None:
                   summary["hero"][appid] = save_webp(data, "heroes/steam/%s.webp" % appid, q=86)
               else:
-                  summary["hero"][appid] = err
-              # logo: optional (many games have none; the site falls back to the title)
+                  fb = [asset("header_2x"), asset("header"), asset("page_background")]
+                  data, err2 = fetch_first(fb)
+                  if data is not None:
+                      summary["hero"][appid] = save_webp(data, "heroes/steam/%s.webp" % appid, q=86)
+                  else:
+                      summary["hero"][appid] = err + "/" + err2
+              # logo: optional
               urls = [asset("logo")] + candidates(appid, "logo.png")
               data, err = fetch_first(urls)
               if data is not None:
