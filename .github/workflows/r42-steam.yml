@@ -28,6 +28,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import io, json, os, subprocess, time, urllib.request
+          from urllib.parse import quote
           from PIL import Image
 
           UA = {"User-Agent": "Mozilla/5.0 RitroHub/1.0"}
@@ -45,6 +46,30 @@ jobs:
                   "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/%s/%s" % (appid, name),
                   "https://cdn.akamai.steamstatic.com/steam/apps/%s/%s" % (appid, name),
               ]
+
+          def browse_assets(appid):
+              """Resolve the real asset paths (hashed store_item_assets folders) for an appid."""
+              payload = {"ids": [{"appid": appid, "item_type": 0}],
+                         "context": {"language": "english", "country_code": "US"},
+                         "data_request": {"include_assets": True}}
+              url = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json=" + quote(json.dumps(payload))
+              data = json.loads(get(url, timeout=30).decode("utf-8", "replace"))
+              items = (data.get("response") or {}).get("store_items") or []
+              item = items[0] if items else {}
+              assets = item.get("assets") or {}
+              fmt = str(assets.get("asset_url_format") or "")
+
+              def asset_url(name):
+                  value = assets.get(name)
+                  if not value:
+                      return ""
+                  if str(value).startswith("http"):
+                      return str(value)
+                  if "${FILENAME}" in fmt:
+                      return "https://shared.akamai.steamstatic.com/store_item_assets/" + fmt.replace("${FILENAME}", str(value))
+                  return "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/%s/%s" % (appid, value)
+
+              return {"name": item.get("name") or "", "url": asset_url}
 
           def save_webp(data, dest, max_w=None, q=88, alpha=False):
               if os.path.isfile(dest):
@@ -72,34 +97,50 @@ jobs:
               im.save(dest, "PNG")
               return "ok"
 
-          summary = {"cover": {}, "hero": {}, "logo": {}, "shots": {}}
-          for appid in ids:
-              for key, names, dest in (
-                  ("cover", ("library_600x900.jpg", "library_600x900_2x.jpg"), "covers/steam/%s.webp" % appid),
-                  ("hero", ("library_hero.jpg",), "heroes/steam/%s.webp" % appid),
-              ):
-                  done = False
-                  for name in names:
-                      for url in candidates(appid, name):
-                          try:
-                              data = get(url)
-                              summary[key][appid] = save_webp(data, dest, q=86)
-                              done = True
-                              break
-                          except Exception as exc:
-                              summary[key][appid] = "miss:" + type(exc).__name__
-                      if done:
-                          break
-              done = False
-              for url in candidates(appid, "logo.png"):
+          def fetch_first(urls):
+              last = None
+              for url in urls:
+                  if not url:
+                      continue
                   try:
-                      data = get(url)
-                      summary["logo"][appid] = save_png(data, "logos/steam/%s.png" % appid)
-                      save_webp(data, "logos/steam/%s.webp" % appid, q=90, alpha=True)
-                      done = True
-                      break
+                      return get(url), ""
                   except Exception as exc:
-                      summary["logo"][appid] = "miss:" + type(exc).__name__
+                      last = "miss:" + type(exc).__name__
+              return None, (last or "miss:no-url")
+
+          summary = {"cover": {}, "hero": {}, "logo": {}, "name": {}, "shots": {}}
+          for appid in ids:
+              info = None
+              try:
+                  info = browse_assets(appid)
+                  summary["name"][appid] = info["name"][:60]
+              except Exception as exc:
+                  summary["name"][appid] = "err:" + type(exc).__name__
+              asset = (info or {}).get("url") or (lambda _n: "")
+              # cover: Steam library capsule 600x900 (2x when available), then old CDN paths
+              urls = [asset("library_capsule_2x"), asset("library_capsule")]
+              urls += candidates(appid, "library_600x900.jpg") + candidates(appid, "library_600x900_2x.jpg")
+              data, err = fetch_first(urls)
+              if data is not None:
+                  summary["cover"][appid] = save_webp(data, "covers/steam/%s.webp" % appid, q=86)
+              else:
+                  summary["cover"][appid] = err
+              # hero: Steam library hero 16:9 (2x when available), then old CDN path
+              urls = [asset("library_hero_2x"), asset("library_hero")]
+              urls += candidates(appid, "library_hero.jpg")
+              data, err = fetch_first(urls)
+              if data is not None:
+                  summary["hero"][appid] = save_webp(data, "heroes/steam/%s.webp" % appid, q=86)
+              else:
+                  summary["hero"][appid] = err
+              # logo: optional (many games have none; the site falls back to the title)
+              urls = [asset("logo")] + candidates(appid, "logo.png")
+              data, err = fetch_first(urls)
+              if data is not None:
+                  summary["logo"][appid] = save_png(data, "logos/steam/%s.png" % appid)
+                  save_webp(data, "logos/steam/%s.webp" % appid, q=90, alpha=True)
+              else:
+                  summary["logo"][appid] = err
               if want_shots:
                   try:
                       raw = get("https://store.steampowered.com/api/appdetails?appids=%s&l=english&cc=us" % appid, timeout=40)
@@ -125,7 +166,7 @@ jobs:
           subprocess.run(["git", "config", "user.email", "ritro-images-bot@users.noreply.github.com"], check=True)
           subprocess.run(["git", "add", "-A"], check=True)
           if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
-              subprocess.run(["git", "commit", "-q", "-m", "images: Steam art (alternate CDN paths)"], check=True)
+              subprocess.run(["git", "commit", "-q", "-m", "images: Steam art (store_item_assets)"], check=True)
               for _ in range(5):
                   if subprocess.run(["git", "pull", "--rebase", "--quiet", "origin", "main"]).returncode == 0 and subprocess.run(["git", "push", "--quiet", "origin", "HEAD:main"]).returncode == 0:
                       print("pushed")
